@@ -105,8 +105,15 @@ if "!NEEDS_SETUP!"=="1" (
     echo [SETUP] Installing remaining dependencies from requirements.txt...
     "%PYEXE%" -m pip install -r requirements.txt
     if errorlevel 1 (
+        echo.
         echo [ERROR] Dependency installation failed.
+        echo [ERROR] The partially-built venv311 has been removed so the next
+        echo [ERROR] run starts clean. Fix the error above, then run this file again.
+        echo.
         pause
+        cd /d "%~dp0"
+        rmdir /s /q "venv311" >nul 2>&1
+        endlocal
         exit /b 1
     )
 
