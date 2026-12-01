@@ -11,22 +11,31 @@ def apply_visual_watermark(frame: np.ndarray) -> np.ndarray:
     """
     Applies a permanent, clearly visible visual watermark to every output frame.
     Complies with SRS §6 — Safety & Ethics: mandatory disclosure, cannot be removed.
+
+    The text is deliberately ASCII-only: cv2.putText uses Hershey stroke fonts
+    which render any non-ASCII character as a box/garbage glyph.
     """
     h, w = frame.shape[:2]
-    text      = "AI GENERATED — PARODY MODE"
+    text      = "AI GENERATED - PARODY MODE"
     font      = cv2.FONT_HERSHEY_SIMPLEX
-    scale     = max(0.5, w / 800)          # scale proportionally to image width
-    thickness = 2
+    scale     = max(0.5, w / 800.0)        # scale proportionally to image width
+    thickness = max(1, int(round(scale * 2)))
     color     = (0, 0, 220)               # Red (BGR)
 
     # Measure text so we can position it properly
     (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
-    text_x = w - tw - 12
-    text_y = h - 12
+    # Guarantee the label always fits inside small frames
+    if tw > w - 24:
+        scale = scale * (w - 24) / float(tw)
+        thickness = max(1, int(round(scale * 2)))
+        (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+    text_x = max(6, w - tw - 12)
+    text_y = max(th + 12, h - 12)
 
     # Semi-transparent background bar for readability
     overlay = frame.copy()
-    cv2.rectangle(overlay, (text_x - 6, text_y - th - 6), (w, h), (0, 0, 0), -1)
+    bar_top = max(0, text_y - th - 8)
+    cv2.rectangle(overlay, (max(0, text_x - 6), bar_top), (w, h), (0, 0, 0), -1)
     cv2.addWeighted(overlay, 0.45, frame, 0.55, 0, frame)
 
     # Shadow + main text

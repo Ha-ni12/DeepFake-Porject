@@ -34,6 +34,16 @@ from backend.dsp_models.voice_cloning import VoiceCloner
 from backend.dsp_models.face_swap import FaceSwapper
 from backend.dsp_models.face_restorer import resolve_providers
 
+# ── Profile allowlist ────────────────────────────────────────────────
+# `profile` arrives from the client as a query/form string and is used to
+# build filesystem paths, so it must never be interpolated unchecked.
+ALLOWED_PROFILES = ("profile_1", "profile_2")
+
+
+def _safe_profile(profile: str) -> str:
+    """Returns `profile` if it is a known key, otherwise profile_1."""
+    return profile if profile in ALLOWED_PROFILES else "profile_1"
+
 # ───────────────────────── App Setup ──────────────────────
 app = FastAPI(
     title="AI Deepfake Interaction System",
@@ -86,10 +96,11 @@ async def health():
 @app.get("/profile-image/{profile}")
 async def get_profile_image(profile: str):
     """Serves a meeting avatar image (separate from face swap templates)."""
-    # Map profile keys to meeting avatar filenames
+    # Map profile keys to meeting avatars. These must match the face templates
+    # served by /process/frame: profile_1 => man.jpg, profile_2 => woman.jpg.
     avatar_map = {
-        "profile_1": "woman.jpg",
-        "profile_2": "man.jpg",
+        "profile_1": "man.jpg",
+        "profile_2": "woman.jpg",
     }
     filename = avatar_map.get(profile)
     if not filename:
@@ -118,6 +129,7 @@ async def process_frame(
     the built-in profile template.
     """
     start_time = time.time()
+    profile = _safe_profile(profile)
 
     # 1. Read & decode source image
     contents = await file.read()
@@ -245,15 +257,16 @@ async def process_voice(
     Otherwise falls back to DSP pitch shifting.
     """
     start_time = time.time()
+    profile = _safe_profile(profile)
 
     # 1. Load source audio
     audio_bytes = await file.read()
     with tempfile.NamedTemporaryFile(suffix=".webm", delete=False) as tmp:
         tmp.write(audio_bytes)
         tmp_path = tmp.name
-        
+
     try:
-        y, _ = librosa.load(tmp_path, sr=16000)
+        y, _ = await asyncio.to_thread(librosa.load, tmp_path, sr=16000)
     except Exception as e:
         os.remove(tmp_path)
         return JSONResponse(status_code=400, content={"error": f"Could not decode audio: {str(e)}"})
@@ -274,40 +287,47 @@ async def process_voice(
                 target_voice_tmp = tmp.name
                 tmp.write(target_voice_bytes)
             # AI voice conversion: transcribe → re-synthesise in target voice
-            y_converted, transcript_out = cloner.clone_voice(
+            y_converted, transcript_out = await asyncio.to_thread(
+                cloner.clone_voice,
                 y, profile=profile, target_voice_path=target_voice_tmp,
-                speed_ratio=speed_ratio, emotion=emotion
+                speed_ratio=speed_ratio, emotion=emotion,
             )
             if pitch_steps != 0.0:
-                y_converted = cloner.pitch_shift(y_converted, n_steps=pitch_steps, sr=cloner.sr)
+                y_converted = await asyncio.to_thread(
+                    cloner.pitch_shift, y_converted, n_steps=pitch_steps, sr=cloner.sr)
         else:
             # Check if a profile voice reference exists
             profile_voice = os.path.join(
                 os.path.dirname(__file__), "dsp_models", "templates", f"{profile}_voice.wav"
             )
             if os.path.isfile(profile_voice) and cloner.tts_engine is not None:
-                y_converted, transcript_out = cloner.clone_voice(
-                    y, profile=profile, speed_ratio=speed_ratio, emotion=emotion
+                y_converted, transcript_out = await asyncio.to_thread(
+                    cloner.clone_voice,
+                    y, profile=profile, speed_ratio=speed_ratio, emotion=emotion,
                 )
                 if pitch_steps != 0.0:
-                    y_converted = cloner.pitch_shift(y_converted, n_steps=pitch_steps, sr=cloner.sr)
+                    y_converted = await asyncio.to_thread(
+                        cloner.pitch_shift, y_converted, n_steps=pitch_steps, sr=cloner.sr)
             else:
                 # Fallback: DSP pitch shift (returns audio at 16 kHz)
                 if cloner.tts_engine is None:
                     print(f"[main] F5-TTS not available — using DSP pitch shift for {profile}.")
                 else:
                     print(f"[main] No reference voice at {profile_voice} — using DSP pitch shift.")
-                y_converted = cloner.pitch_shift(y, n_steps=pitch_steps)
+                y_converted = await asyncio.to_thread(
+                    cloner.pitch_shift, y, n_steps=pitch_steps)
                 if speed_ratio != 1.0 and speed_ratio > 0.0:
-                    y_converted = librosa.effects.time_stretch(y=y_converted, rate=speed_ratio)
+                    y_converted = await asyncio.to_thread(
+                        librosa.effects.time_stretch, y=y_converted, rate=speed_ratio)
                 out_sr = 16000
 
         # 3. Apply mandatory inaudible audio watermark at the correct sample rate
-        y_watermarked = apply_audio_watermark(y_converted, sr=out_sr)
+        y_watermarked = await asyncio.to_thread(apply_audio_watermark, y_converted, sr=out_sr)
 
         # 4. Evaluate — resample original (16 kHz) up to the output rate so frames align
         if out_sr != 16000:
-            y_eval = librosa.resample(y, orig_sr=16000, target_sr=out_sr)
+            y_eval = await asyncio.to_thread(
+                librosa.resample, y, orig_sr=16000, target_sr=out_sr)
         else:
             y_eval = y
         min_len = min(len(y_eval), len(y_watermarked))
@@ -356,6 +376,7 @@ async def process_tts(
     or falls back to pyttsx3 + pitch shift.
     """
     start_time = time.time()
+    profile = _safe_profile(profile)
     target_voice_tmp = None
 
     try:
@@ -365,20 +386,23 @@ async def process_tts(
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                 target_voice_tmp = tmp.name
                 tmp.write(target_voice_bytes)
-            y = cloner.clone_tts(
+            y = await asyncio.to_thread(
+                cloner.clone_tts,
                 text, profile=profile, target_voice_path=target_voice_tmp,
-                speed_ratio=speed_ratio, emotion=emotion
+                speed_ratio=speed_ratio, emotion=emotion,
             )
         else:
-            y = cloner.clone_tts(
-                text, profile=profile, speed_ratio=speed_ratio, emotion=emotion
+            y = await asyncio.to_thread(
+                cloner.clone_tts,
+                text, profile=profile, speed_ratio=speed_ratio, emotion=emotion,
             )
 
         if pitch_steps != 0.0:
-            y = cloner.pitch_shift(y, n_steps=pitch_steps, sr=cloner.sr)
+            y = await asyncio.to_thread(
+                cloner.pitch_shift, y, n_steps=pitch_steps, sr=cloner.sr)
 
         # Apply mandatory inaudible audio watermark at the cloner sample rate
-        y_watermarked = apply_audio_watermark(y, sr=cloner.sr)
+        y_watermarked = await asyncio.to_thread(apply_audio_watermark, y, sr=cloner.sr)
 
         # Evaluate (compare TTS output before and after watermark)
         min_len = min(len(y), len(y_watermarked))
@@ -486,6 +510,7 @@ async def simulation_interact(
     3. Synthesises the AI reply to voice
     """
     start_time = time.time()
+    profile = _safe_profile(profile)
     target_voice_tmp = None
     try:
         # Load user audio
@@ -493,21 +518,21 @@ async def simulation_interact(
         with tempfile.NamedTemporaryFile(suffix=".webm", delete=False) as tmp:
             tmp.write(audio_bytes)
             tmp_path = tmp.name
-            
+
         try:
-            y, _ = librosa.load(tmp_path, sr=16000)
+            y, _ = await asyncio.to_thread(librosa.load, tmp_path, sr=16000)
         except Exception as e:
             os.remove(tmp_path)
             return JSONResponse(status_code=400, content={"error": f"Audio decode error: {e}"})
         os.remove(tmp_path)
 
         # 1. Transcribe (Speech-to-Text)
-        user_text = cloner._transcribe(y)
+        user_text = await asyncio.to_thread(cloner._transcribe, y)
         if not user_text or user_text.strip() == "":
             return JSONResponse(status_code=400, content={"error": "Could not understand audio. Please try speaking again."})
 
         # 2. Chat/LLM (Text-to-Text)
-        ai_reply = conversation.respond(user_text, profile)
+        ai_reply = await asyncio.to_thread(conversation.respond, user_text, profile)
 
         # 3. Synthesise AI audio (Text-to-Speech)
         if target_file is not None:
@@ -515,11 +540,14 @@ async def simulation_interact(
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp2:
                 target_voice_tmp = tmp2.name
                 tmp2.write(target_voice_bytes)
-            y_out = cloner.clone_tts(ai_reply, profile=profile, target_voice_path=target_voice_tmp)
+            y_out = await asyncio.to_thread(
+                cloner.clone_tts, ai_reply, profile=profile,
+                target_voice_path=target_voice_tmp,
+            )
         else:
-            y_out = cloner.clone_tts(ai_reply, profile=profile)
-            
-        y_watermarked = apply_audio_watermark(y_out, sr=cloner.sr)
+            y_out = await asyncio.to_thread(cloner.clone_tts, ai_reply, profile=profile)
+
+        y_watermarked = await asyncio.to_thread(apply_audio_watermark, y_out, sr=cloner.sr)
 
         # Encode resulting audio
         out_buffer = io.BytesIO()
@@ -572,6 +600,7 @@ async def chat(
         return JSONResponse(status_code=400, content={"error": "Missing 'message'."})
 
     # Run the (potentially blocking) Gemini / offline call off the event loop
+    prof = _safe_profile(prof)
     start_time = time.time()
     reply = await asyncio.to_thread(conversation.respond, msg, prof)
     latency = (time.time() - start_time) * 1000
@@ -584,7 +613,17 @@ async def chat(
 async def export_report():
     """Downloads the session CSV containing all logged evaluation metrics."""
     report_path = "session_metrics.csv"
+    # The Evaluator writes the header row on import, so a file may exist with
+    # zero data rows. Only serve the report once at least one run is logged.
+    has_data = False
     if os.path.exists(report_path):
+        try:
+            with open(report_path, "r", encoding="utf-8", errors="ignore") as f:
+                # header line + at least one data line
+                has_data = sum(1 for _ in f) > 1
+        except OSError:
+            has_data = False
+    if has_data:
         filename = f"DSP_Project_Report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
         return FileResponse(
             path=report_path,
@@ -612,11 +651,14 @@ async def swap_video(
     _eps = resolve_providers()
     _ep_name = (_eps[0][0] if isinstance(_eps[0], tuple) else _eps[0]) if _eps else "Unknown"
     print(f"[swap-video] Starting — EP: {_ep_name} | hd={hd}")
+    profile = _safe_profile(profile)
 
     # 1. Save uploaded video to a temp file
     tmp_in = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
-    tmp_in.write(await video.read())
-    tmp_in.close()
+    try:
+        tmp_in.write(await video.read())
+    finally:
+        tmp_in.close()
 
     # 2. Resolve target face image
     target_img = None
@@ -643,11 +685,21 @@ async def swap_video(
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total  = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
+    if width <= 0 or height <= 0 or not np.isfinite(fps) or fps <= 0:
+        cap.release()
+        os.unlink(tmp_in.name)
+        return JSONResponse(status_code=400, content={"error": "Video has invalid dimensions or frame rate."})
+
     tmp_vid = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
     tmp_vid.close()
     writer = cv2.VideoWriter(
         tmp_vid.name, cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height)
     )
+    if not writer.isOpened():
+        cap.release()
+        os.unlink(tmp_in.name)
+        os.unlink(tmp_vid.name)
+        return JSONResponse(status_code=500, content={"error": "Could not open video writer (missing codec)."})
 
     processed = 0
     _t0 = time.time()
@@ -661,6 +713,12 @@ async def swap_video(
             )
         except Exception:
             swapped = frame
+        # Mandatory visual disclosure on EVERY output frame, exactly like the
+        # still-image path (/process/frame). Without this the video output
+        # shipped unmarked, violating the project's own watermarking policy.
+        if swapped is None or swapped.shape[:2] != (height, width):
+            swapped = frame
+        swapped = apply_visual_watermark(swapped.copy())
         writer.write(swapped)
         processed += 1
         if processed % 10 == 0 or processed == 1:
@@ -790,7 +848,7 @@ async def live_swap(ws: WebSocket):
                 if msg.get("target_b64"):
                     target_img = _decode_data_url_jpeg(msg["target_b64"])
                 if target_img is None:
-                    profile = msg.get("profile", "profile_1")
+                    profile = _safe_profile(msg.get("profile", "profile_1"))
                     tpl = os.path.join(
                         os.path.dirname(__file__), "dsp_models", "templates", f"{profile}.jpg"
                     )

@@ -27,5 +27,7 @@ crash.log
 session_metrics.csv
 test_metrics.csv
 test_assets/
+logs_and_temp/
+*.part
 .idea/
 .vscode/

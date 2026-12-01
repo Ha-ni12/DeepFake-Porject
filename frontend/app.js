@@ -665,8 +665,10 @@ async function checkApiHealth() {
     const speakingRing = document.getElementById('speaking-ring');
     const progressBar = document.getElementById('progress-bar');
     const progressBarWrap = document.getElementById('progress-bar-wrap');
-    const aiAvatarImg = document.getElementById('ai-avatar-img');
-    const aiAvatarFallback = document.getElementById('ai-avatar-fallback');
+    // AI avatar markup was replaced by the live audio visualiser; these
+    // references are kept null so older code paths remain harmless no-ops.
+    const aiAvatarImg = null;
+    const aiAvatarFallback = null;
     const transcript = document.getElementById('meeting-transcript');
     const transcriptEmpty = document.getElementById('transcript-empty');
     const transcriptCount = document.getElementById('transcript-count');
@@ -1116,13 +1118,15 @@ async function checkApiHealth() {
 
 (function initMetricsModule() {
     const exportBtn = document.getElementById('export-btn');
+    if (!exportBtn) return;  // metrics panel not present
 
     exportBtn.addEventListener('click', async () => {
         try {
             const res = await fetch(`${API_BASE}/export/report`);
             if (!res.ok) {
-                const err = await res.json();
-                alert(err.error || 'Export failed — run some processing tasks first.');
+                let msg = 'Export failed — run some processing tasks first.';
+                try { const err = await res.json(); msg = err.error || msg; } catch (_) {}
+                alert(msg);
                 return;
             }
             const blob = await res.blob();
@@ -1132,11 +1136,11 @@ async function checkApiHealth() {
             a.download = `DSP_Deepfake_Report_${new Date().toISOString().slice(0, 10)}.csv`;
             document.body.appendChild(a);
             a.click();
-            URL.revokeObjectURL(url);
-            a.remove();
-            // Show metrics
-            updateMetrics(result);
-            updateChart();
+            // Revoke on the next tick: revoking synchronously can cancel the
+            // download in some browsers.
+            setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 0);
+            // Refresh the on-page chart from the values accumulated this session.
+            renderMetricsChart();
         } catch (err) {
             alert('Export error: ' + err.message);
         }
@@ -1450,14 +1454,17 @@ function showFilename(file, labelEl, inputEl) {
         if (inputEl) inputEl.value = '';
         labelEl.classList.add('hidden');
         labelEl.innerHTML = '';
-        
+
+        // Reset the face-swap preview to the empty placeholder state.
         if (inputEl && inputEl.id === 'media-input') {
-            const preview = document.getElementById('original-preview');
-            const placeholder = document.getElementById('original-placeholder');
+            const preview = document.getElementById('original-preview-only');
+            const placeholder = document.getElementById('face-placeholder');
+            const slider = document.getElementById('slider-interactive');
             if (preview && placeholder) {
                 preview.classList.add('hidden');
-                placeholder.classList.remove('hidden');
-                preview.src = '';
+                preview.removeAttribute('src');
+                slider && slider.classList.add('hidden');
+                placeholder.style.display = 'flex';
             }
         }
     };

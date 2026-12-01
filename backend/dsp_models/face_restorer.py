@@ -21,6 +21,12 @@ import cv2
 import numpy as np
 import urllib.request
 
+# Allow `from download_models import download` when the process was started from
+# the project root (start_server.bat / `python -m uvicorn backend.main:app`).
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _ROOT_DIR not in sys.path:
+    sys.path.append(_ROOT_DIR)
+
 _MODEL_PATH = os.path.join(os.path.dirname(__file__), "GFPGANv1.4.onnx")
 # Mirrors are tried in order. First successful download wins.
 # (xuanandsix's old GitHub release 404'd, so HF mirrors come first.)
@@ -186,35 +192,17 @@ def _download_model() -> bool:
     """Downloads GFPGANv1.4.onnx with a progress bar. Returns True on success."""
     os.makedirs(os.path.dirname(_MODEL_PATH), exist_ok=True)
 
-    def _progress(block_num, block_size, total_size):
-        downloaded = block_num * block_size
-        if total_size > 0:
-            pct = min(100.0, 100.0 * downloaded / total_size)
-            mb = downloaded / (1024 * 1024)
-            tot = total_size / (1024 * 1024)
-            sys.stdout.write(f"\r[GFPGAN]   {pct:5.1f}%  {mb:6.1f} / {tot:.1f} MB")
-            sys.stdout.flush()
-
-    for url in _MODEL_URLS:
-        try:
-            print(f"[GFPGAN] Downloading model (~333 MB) from {url}")
-            print(f"[GFPGAN]   -> {_MODEL_PATH}")
-            urllib.request.urlretrieve(url, _MODEL_PATH, _progress)
-            print()  # newline after progress bar
-            print("[GFPGAN] Download complete.")
-            return True
-        except Exception as e:
-            print(f"\n[GFPGAN] Mirror failed: {e}")
-            if os.path.isfile(_MODEL_PATH):
-                try:
-                    os.remove(_MODEL_PATH)
-                except OSError:
-                    pass
-            # Try next mirror
-            continue
-
-    print("[GFPGAN] All mirrors exhausted.")
-    return False
+    # Reuse the validated, atomic downloader from the project root so an
+    # interrupted transfer is never left in place as a "valid" model.
+    try:
+        from download_models import download as _safe_download, GFPGAN_MIN_BYTES
+        _safe_download(_MODEL_URLS, _MODEL_PATH, GFPGAN_MIN_BYTES)
+        return os.path.isfile(_MODEL_PATH)
+    except SystemExit:
+        return False
+    except Exception as e:
+        print(f"[GFPGAN] Download failed: {e}")
+        return False
 
 
 class GFPGANRestorer:
@@ -344,29 +332,16 @@ class CodeFormerRestorer:
 
     def _download(self) -> bool:
         os.makedirs(os.path.dirname(_CF_MODEL_PATH), exist_ok=True)
-        for url in _CF_MODEL_URLS:
-            try:
-                print(f"[CodeFormer] Trying: {url}")
-
-                def _prog(b, bs, total):
-                    if total > 0:
-                        sys.stdout.write(
-                            f"\r[CodeFormer] {min(100.0, 100.0*b*bs/total):5.1f}%"
-                        )
-                        sys.stdout.flush()
-
-                urllib.request.urlretrieve(url, _CF_MODEL_PATH, _prog)
-                print()
-                print(f"[CodeFormer] Saved to {_CF_MODEL_PATH}.")
-                return True
-            except Exception as e:
-                print(f"\n[CodeFormer] Mirror failed: {e}")
-                if os.path.isfile(_CF_MODEL_PATH):
-                    try:
-                        os.remove(_CF_MODEL_PATH)
-                    except OSError:
-                        pass
-        return False
+        # Same validated, atomic downloader as download_models.py.
+        try:
+            from download_models import download as _safe_download, CODEFORMER_MIN_BYTES
+            _safe_download(_CF_MODEL_URLS, _CF_MODEL_PATH, CODEFORMER_MIN_BYTES)
+            return os.path.isfile(_CF_MODEL_PATH)
+        except SystemExit:
+            return False
+        except Exception as e:
+            print(f"[CodeFormer] Download failed: {e}")
+            return False
 
     # ── public API ───────────────────────────────────────────────────
 

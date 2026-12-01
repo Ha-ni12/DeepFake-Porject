@@ -19,11 +19,13 @@ An advanced, interactive deepfake synthesis and evaluation platform. This system
 *   **buffalo_l & Inswapper 128**: Dense 106-landmark topological analysis for face alignment.
 *   **Interactive Delaunay Mesh Visualization**: Live triangulation overlay demonstrating face tracking coverage.
 *   **Strict Anatomical Hulls**: Constrains face swaps strictly to the facial features, eliminating hair, ears, and background bleeding.
-*   **Pyramid Blending**: Multi-band frequency-domain blending using a 5-level Laplacian pyramid to seamlessly merge skin textures.
-*   **GFPGAN ONNX Face Restoration**: Integrated HD face restoration for crisp high-resolution outputs.
+*   **Pyramid Blending**: Multi-band frequency-domain blending using a 5-level Laplacian pyramid to seamlessly merge skin textures (computed on a padded face crop, then composited at full resolution).
+*   **Per-Zone Colour Transfer**: Independent LAB-space colour correction for forehead, cheeks, nose, chin and mouth so lighting gradients survive the blend.
+*   **CodeFormer / GFPGAN ONNX Face Restoration**: Integrated HD face restoration (CodeFormer preferred, GFPGAN fallback) for crisp high-resolution outputs.
+*   **Confined Unsharp Mask**: Recovers skin texture lost during blending without affecting the surrounding frame.
 
 ### 💬 3. Multi-Tier Conversational AI personality
-*   **Dynamic API Cascade**: Automatic API fallback chain from Gemini 2.5 Flash -> Groq LLaMA3 -> Offline 100x Keyword personality matcher.
+*   **Dynamic API Cascade**: Automatic fallback chain from Gemini 2.5 Flash → Groq (Llama 3.1 8B → Llama 3.3 70B) → offline keyword personality matcher.
 
 ### 📊 4. Academic Quality & Safety Evaluation
 *   **Quantitative Metrics**: Dynamic calculation of SSIM, PSNR (image quality), MCD (Mel-Cepstral Distortion), and SNR (signal-to-noise ratio).
@@ -39,15 +41,20 @@ An advanced, interactive deepfake synthesis and evaluation platform. This system
 *   Microsoft Visual C++ Build Tools (required for some packages)
 
 ### 1. Install Dependencies
-Initialize your virtual environment and install standard requirements:
+`torch` / `torchaudio` 2.5.1 are **not published on PyPI** (the build tag `+cu121` only exists on the PyTorch wheel index), so they must be installed first:
+
 ```bash
 python -m venv venv311
 .\venv311\Scripts\activate
+pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
 pip install -r requirements.txt
 ```
 
+For a CPU-only machine replace `cu121` with `cpu` in the index URL.
+Alternatively, just run `start_server.bat` — it detects a missing `venv311`, installs Python 3.11 dependencies, and starts the server.
+
 ### 2. Download Model Weights
-Run the one-shot model downloader to fetch GFPGAN and facial models:
+Run the one-shot model downloader to fetch the face-swap and restoration models (inswapper_128, SimSwap, cross-face, blendswap, CodeFormer, GFPGAN). Every download is validated (size + ONNX header) and written atomically, so an interrupted transfer is never mistaken for a complete model:
 ```bash
 python download_models.py
 ```
@@ -65,26 +72,23 @@ Once active, visit **[http://127.0.0.1:8000/app/](http://127.0.0.1:8000/app/)** 
 ```text
 deepfake_interaction_system/
 ├── backend/                  # DSP core, model wrappers, FastAPI server routes
-├── docs/                     # Academic specs, designs, and quality audit logs
-│   ├── deepfake-SRS.pdf
-│   ├── dsp_sdd.pdf
-│   └── CHANGES.txt
+│   ├── core/                 # evaluation, watermarking, conversation
+│   └── dsp_models/           # face_swap, face_restorer, voice_cloning
+├── docs/                     # Academic specs (SRS, SDD) and CHANGES.txt
 ├── frontend/                 # Glassmorphic HTML5 / Vanilla JS UI client
-├── tests/                    # Automation verification & testing scripts
-│   ├── create_test_assets.py
-│   ├── test_api_endpoints.py
-│   ├── test_backend.py
-│   ├── test_direct.py
-│   └── test_voice_features.py
-├── test_assets/              # Auto-generated verification images & audio
-├── logs_and_temp/            # Crash logs, installation logs, and debug reports
-│   ├── 4.57
-│   ├── crash.log
-│   ├── test_metrics.csv
-│   └── the domain.txt
+├── logs_and_temp/            # Local scratch space (logs/logs are git-ignored)
+├── create_test_assets.py     # Generates verification images & audio
+├── test_api_endpoints.py     # End-to-end endpoint smoke tests
+├── test_backend.py           # Health / TTS / voice upload checks
+├── test_direct.py            # Direct module-level checks
+├── test_voice_features.py    # Voice-feature regression checks
+├── download_models.py        # Validated, atomic model downloader
+├── generate_templates.py     # Placeholder face templates
 ├── requirements.txt          # Python package dependencies
+├── start_server.bat          # One-click bootstrap + launch (Windows)
 └── README.md                 # Project overview and quickstart
 ```
+Tests read `BASE_URL` from the environment (default `http://127.0.0.1:8000`), so they can be pointed at a running server.
 
 ---
 

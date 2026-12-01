@@ -52,6 +52,10 @@ class VoiceCloner:
         # Results are kept in memory only - no _f5ready.wav files written to disk.
         self._preprocessed_ref_cache: dict = {}
         self._preprocessed_ref_tmpfiles: list = []  # track temp files for cleanup
+        # Files are kept only for the two built-in profile references; uploaded
+        # target voices are per-request temp files and would otherwise pile up
+        # as unbounded caches + leaked temp WAVs over a long session.
+        self._ref_cache_max = 4
 
         # Cache: maps preprocessed WAV path -> transcription string.
         # F5-TTS needs the exact text spoken in the reference audio.
@@ -282,6 +286,23 @@ class VoiceCloner:
             cached = self._preprocessed_ref_cache[speaker_wav_path]
             if os.path.isfile(cached):
                 return cached
+            # Stale entry (temp file cleaned up) — drop it and rebuild.
+            self._preprocessed_ref_cache.pop(speaker_wav_path, None)
+            self._ref_text_cache.pop(cached, None)
+
+        # Bound the cache: evict the oldest entry once it is full. Only the
+        # built-in profile references stay resident; uploaded target voices are
+        # fresh temp paths on every request, so this prevents leak growth.
+        if len(self._preprocessed_ref_cache) >= self._ref_cache_max:
+            old_src, old_tmp = next(iter(self._preprocessed_ref_cache.items()))
+            self._preprocessed_ref_cache.pop(old_src, None)
+            self._ref_text_cache.pop(old_tmp, None)
+            if old_tmp in self._preprocessed_ref_tmpfiles:
+                self._preprocessed_ref_tmpfiles.remove(old_tmp)
+            try:
+                os.remove(old_tmp)
+            except OSError:
+                pass
 
         t0 = time.time()
         print(f"[VoiceCloner] Preprocessing reference audio: "

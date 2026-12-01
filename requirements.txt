@@ -113,7 +113,6 @@ omegaconf==2.3.1
 onnx==1.21.0
 onnxruntime-gpu==1.26.0
 openai-whisper==20250625
-opencv-python==4.13.0.92
 opencv-python-headless==4.13.0.92
 orjson==3.11.9
 packaging==26.2
@@ -136,7 +135,6 @@ pydub==0.25.1
 Pygments==2.20.0
 pyparsing==3.3.2
 pypinyin==0.55.0
-pypiwin32==223
 pysbd==0.3.4
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.2
@@ -176,10 +174,18 @@ tiktoken==0.12.0
 tokenizers==0.22.2
 tomli==2.4.1
 tomlkit==0.13.3
-torch==2.5.1+cu121
+# torch / torchaudio 2.5.1+cu121 are NOT published on PyPI — the +cu121 local
+# version only exists on the PyTorch CUDA wheel index. Install them first with:
+#   pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
+# then install this file without re-resolving them:
+#   pip install -r requirements.txt --no-deps-check  (or: pip install -r requirements.txt)
+# For a CPU-only machine replace cu121 with cpu in the index URL above.
+torch==2.5.1
 torch-einops-utils==0.1.4
-torchaudio==2.5.1+cu121
-torchcodec==0.11.1
+torchaudio==2.5.1
+# torchcodec is pinned to the release built against torch 2.5.1; 0.11.x targets
+# newer torch builds and fails to import against 2.5.1.
+torchcodec==0.2.1
 torchdiffeq==0.2.5
 tqdm==4.67.3
 transformers==4.57.6

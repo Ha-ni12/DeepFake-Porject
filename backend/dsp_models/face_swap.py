@@ -605,25 +605,147 @@ class FaceSwapper:
     def _post_process(self, swapped: np.ndarray, original: np.ndarray,
                       face) -> np.ndarray:
         """
-        Quality-preserving post-processing:
-          1. (Optional) GFPGAN HD face restoration on a padded face crop.
-          2. Strict Anatomical Masking to ensure the swapped face DOES NOT
-             bleed into the hair, ears, or background.
-        """
-        if getattr(self, "restorer", None) is not None and self.restorer.available:
-            # Restore the swapped face to HD
-            processed_face = self._restore_face_region(swapped, face)
-        else:
-            processed_face = swapped
+        Quality-preserving post-processing (matches the module docstring):
 
-        # Apply a strict anatomical mask to guarantee we only swap the inner face
-        # and completely ignore the hair, ears, and background.
+          1. (Optional) HD face restoration of the face crop (CodeFormer/GFPGAN).
+          2. Anatomical region mask built from the 106 landmarks (jawline → brows),
+             strictly excluding hair / ears / background.
+          3. Laplacian-pyramid multi-band blend of the swapped face into the
+             original frame using that mask.
+          4. Per-zone (forehead / cheeks / nose / chin / mouth) colour transfer
+             in LAB space so lighting gradients survive the blend.
+          5. Confined unsharp mask to recover detail lost in the blend.
+
+        Every optional stage is best-effort: on any failure the previous stage's
+        result is returned, so the swap never hard-fails because of a blend step.
+        """
+        if swapped is None or original is None or swapped.shape != original.shape:
+            return swapped
+
+        # 1. Optional HD restoration
+        processed_face = swapped
+        if getattr(self, "restorer", None) is not None and self.restorer.available:
+            processed_face = self._restore_face_region(swapped, face)
+
+        # 2. Anatomical face mask
         strict_mask = self._build_strict_face_mask(original.shape[:2], face)
-        mask_3c = strict_mask[:, :, np.newaxis]
-        
-        # Blend the processed face back into the purely original image
-        final_blend = processed_face * mask_3c + original * (1.0 - mask_3c)
-        return final_blend.astype(np.uint8)
+
+        # 3. Multi-band (Laplacian) blend instead of a flat alpha composite.
+        #    The blend only matters inside the (soft) face mask, so it is
+        #    5–8× cheaper on a padded face crop than on a 1080p frame; the
+        #    painted result is then composited back at full resolution.
+        try:
+            final = self._blend_in_face_crop(processed_face, original, strict_mask, face)
+        except Exception as e:
+            print(f"[FaceSwapper] Laplacian blend failed ({e}); using alpha blend.")
+            mask_3c = strict_mask[:, :, np.newaxis]
+            final = (processed_face.astype(np.float32) * mask_3c +
+                     original.astype(np.float32) * (1.0 - mask_3c)).astype(np.uint8)
+
+        # 4. Per-zone colour correction (keeps the target identity's chroma).
+        #    Restricted to the face bounding box for the same reason as the
+        #    blend: the transfer only touches masked pixels anyway.
+        try:
+            final = self._colour_correct_in_face_crop(final, original, strict_mask, face)
+        except Exception as e:
+            print(f"[FaceSwapper] Per-zone colour correction skipped: {e}")
+
+        # 5. Detail recovery — also masked, so run it on the face crop only.
+        try:
+            final = self._sharpen_in_face_crop(final, strict_mask, face, amount=0.25)
+        except Exception as e:
+            print(f"[FaceSwapper] Sharpening skipped: {e}")
+
+        return final.astype(np.uint8)
+
+    def _sharpen_in_face_crop(self, frame: np.ndarray, mask: np.ndarray,
+                              face, amount: float = 0.25) -> np.ndarray:
+        """`_sharpen` restricted to the padded face bounding box."""
+        h, w = frame.shape[:2]
+        pad = int(min(h, w) * 0.08) + 16
+        x1, y1, x2, y2 = [int(round(v)) for v in face.bbox]
+        x1 = max(0, min(w, x1 - pad)); y1 = max(0, min(h, y1 - pad))
+        x2 = max(0, min(w, x2 + pad)); y2 = max(0, min(h, y2 + pad))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            return frame
+        out = frame.copy()
+        out[y1:y2, x1:x2] = self._sharpen(frame[y1:y2, x1:x2], mask[y1:y2, x1:x2],
+                                          amount=amount)
+        return out
+
+    def _blend_in_face_crop(self, swapped: np.ndarray, original: np.ndarray,
+                            mask: np.ndarray, face) -> np.ndarray:
+        """
+        Runs the Laplacian-pyramid blend only on the padded face bounding box.
+
+        The mask is feathered for `min(h, w) * 0.08` px, so the crop is padded
+        generously (mask feather radius + 16 px, clamped to the frame). Pixels
+        outside the crop are pure background and are copied straight from
+        `original`, so the result is identical to a full-frame blend but the
+        pyramid maths runs on a small crop.
+        """
+        if swapped is None or original is None or swapped.shape != original.shape:
+            return swapped
+        if mask.ndim != 2:
+            mask = np.asarray(mask, dtype=np.float32).reshape(original.shape[:2])
+        if mask.shape != original.shape[:2]:
+            mask = np.asarray(mask, dtype=np.float32).reshape(original.shape[:2])
+
+        h, w = original.shape[:2]
+        feather = int(min(h, w) * 0.08)
+        pad = feather + 16
+
+        x1, y1, x2, y2 = [int(round(v)) for v in face.bbox]
+        x1 = max(0, min(w, x1 - pad))
+        y1 = max(0, min(h, y1 - pad))
+        x2 = max(0, min(w, x2 + pad))
+        y2 = max(0, min(h, y2 + pad))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            raise ValueError("face crop too small")
+
+        sub_s = swapped[y1:y2, x1:x2]
+        sub_o = original[y1:y2, x1:x2]
+        sub_m = mask[y1:y2, x1:x2]
+
+        blended = self._laplacian_blend(sub_s, sub_o, sub_m, levels=5)
+
+        out = original.copy()
+        out[y1:y2, x1:x2] = blended
+        # Restore untouched background where the blend touched zero-mask pixels
+        unchanged = sub_m <= 0.0
+        if np.any(unchanged):
+            region = out[y1:y2, x1:x2]
+            region[unchanged] = sub_o[unchanged]
+        return out
+
+    def _colour_correct_in_face_crop(self, frame: np.ndarray, original: np.ndarray,
+                                     mask: np.ndarray, face) -> np.ndarray:
+        """
+        Applies `_correct_colour_per_zone` to the padded face crop only, then
+        composites it back. Colour transfer modifies nothing outside the mask,
+        so this is equivalent to a full-frame pass at a fraction of the cost.
+        """
+        if frame is None or original is None or frame.shape != original.shape:
+            return frame
+        h, w = original.shape[:2]
+        pad = int(min(h, w) * 0.08) + 16
+        x1, y1, x2, y2 = [int(round(v)) for v in face.bbox]
+        x1 = max(0, min(w, x1 - pad)); y1 = max(0, min(h, y1 - pad))
+        x2 = max(0, min(w, x2 + pad)); y2 = max(0, min(h, y2 + pad))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            return frame
+
+        sub_f = frame[y1:y2, x1:x2]
+        sub_o = original[y1:y2, x1:x2]
+        sub_m = mask[y1:y2, x1:x2]
+        # Zone masks are built directly in crop space (landmarks shifted by
+        # -x1,-y1) instead of building them full-frame and slicing.
+        sub_zones = self._build_zone_masks((y2 - y1, x2 - x1), face, dx=x1, dy=y1)
+        corrected = self._correct_colour_per_zone(sub_f, sub_o, sub_m, sub_zones)
+
+        out = frame.copy()
+        out[y1:y2, x1:x2] = corrected
+        return out
 
     def _build_strict_face_mask(self, frame_shape: tuple, face) -> np.ndarray:
         """
@@ -837,18 +959,22 @@ class FaceSwapper:
 
         return mask.astype(np.float32) / 255.0
 
-    def _build_zone_masks(self, frame_shape: tuple, face) -> dict:
+    def _build_zone_masks(self, frame_shape: tuple, face, dx: int = 0, dy: int = 0) -> dict:
         """
         Builds individual soft masks for each facial zone (forehead, cheeks,
         nose, chin, mouth) using the 106-landmark topology.
         Falls back to an empty dict if dense landmarks are unavailable.
+
+        `dx`/`dy` optionally translate the landmarks by (-dx, -dy) so the same
+        code can build masks directly in crop coordinates; building them at
+        crop size is several times cheaper than building full-frame and slicing.
         """
         landmarks = getattr(face, 'landmark_2d_106', None)
         if landmarks is None or len(landmarks) < 106:
             return {}
 
         h, w = frame_shape
-        pts_all = landmarks.astype(np.int32)
+        pts_all = landmarks.astype(np.int32) - np.array([dx, dy], dtype=np.int32)
         zones = {}
 
         # ── Forehead (synthesised) ────────────────────────────────────
@@ -979,11 +1105,23 @@ class FaceSwapper:
         Math per level l:
             L_blend(l) = G_mask(l) · L_swap(l) + (1 − G_mask(l)) · L_orig(l)
         """
-        # Ensure dimensions are suitable for the pyramid (divisible by 2^levels)
         h, w = swapped.shape[:2]
+        # A pyramid needs an even image at every level; scale the level count
+        # down for small frames instead of up, so small images never crash.
+        max_levels = 1
+        while max_levels < levels and (min(h, w) // (2 ** (max_levels + 1))) >= 2:
+            max_levels += 1
+        levels = max_levels
+
+        # Ensure dimensions are suitable for the pyramid (divisible by 2^levels)
         factor = 2 ** levels
         new_h = (h // factor) * factor
         new_w = (w // factor) * factor
+        if new_h < 4 or new_w < 4:
+            # Frame too small for a pyramid — fall back to the plain alpha blend
+            mask_3c = mask[:, :, np.newaxis] if mask.ndim == 2 else mask
+            return (swapped.astype(np.float32) * mask_3c +
+                    original.astype(np.float32) * (1.0 - mask_3c)).astype(np.uint8)
 
         if new_h != h or new_w != w:
             s_img = swapped[:new_h, :new_w]
@@ -996,11 +1134,15 @@ class FaceSwapper:
 
         s_f = s_img.astype(np.float32)
         o_f = o_img.astype(np.float32)
+        # Mask must be 3-channel so it broadcasts over BGR images
+        if m_img.ndim == 2:
+            m_img = m_img[:, :, np.newaxis]
+        m_f = np.repeat(m_img, 3, axis=2) if m_img.shape[2] == 1 else m_img
 
         # Build Gaussian pyramids
         gp_s = [s_f]
         gp_o = [o_f]
-        gp_m = [m_img]
+        gp_m = [m_f]
 
         for _ in range(levels):
             gp_s.append(cv2.pyrDown(gp_s[-1]))
@@ -1021,7 +1163,7 @@ class FaceSwapper:
         # Blend each level using the mask pyramid
         lp_blend = []
         for i in range(levels + 1):
-            m = gp_m[i][:, :, np.newaxis] if m_img.ndim == 2 or gp_m[i].ndim == 2 else gp_m[i]
+            m = gp_m[i]
             if m.ndim == 2:
                 m = m[:, :, np.newaxis]
             blended_level = lp_s[i] * m + lp_o[i] * (1.0 - m)

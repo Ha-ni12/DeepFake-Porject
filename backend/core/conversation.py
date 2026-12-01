@@ -5,8 +5,10 @@ or an expanded fallback keyword-matching engine (offline).
 """
 
 import os
+import re
 import random
 import logging
+import threading
 import requests
 import json
 from dotenv import load_dotenv
@@ -216,65 +218,90 @@ _FALLBACK_RESPONSES = [
 ]
 
 
+def _keyword_hit(keyword: str, msg_lower: str, _wordcache: dict = {}) -> bool:
+    """
+    True when `keyword` occurs in `msg_lower` as a whole word / phrase.
+
+    A naive `keyword in msg_lower` substring test makes "hi" match "this",
+    "which" and "architecture", so keyword lists are matched on word
+    boundaries instead. Multi-word phrases ("meaning of life") are matched
+    verbatim. Compiled patterns are cached per keyword.
+    """
+    pattern = _wordcache.get(keyword)
+    if pattern is None:
+        escaped = re.escape(keyword.strip())
+        pattern = re.compile(r"(?<![a-z0-9])" + escaped + r"(?![a-z0-9])")
+        _wordcache[keyword] = pattern
+    return pattern.search(msg_lower) is not None
+
+
 class ConversationEngine:
     """
     Generates personality-appropriate responses based on the selected celebrity profile.
     Uses Google Gemini API if the GEMINI_API_KEY is present, otherwise falls back
     to an extensively expanded offline keyword-matching simulation.
+
+    Conversation history is stored per session key so concurrent clients (and
+    different profiles) never see each other's turns. The key defaults to a
+    single shared "default" session, which matches the original behaviour for
+    the single-user local frontend.
     """
 
-    def __init__(self):
-        self.history = []
+    # Global cascade order. The first model that answers wins.
+    # `llama-3.1-70b-versatile` was decommissioned by Groq; the 8B instant
+    # model is the current free-tier default, so it is tried first.
+    GROQ_MODELS = ("llama-3.1-8b-instant", "llama-3.3-70b-versatile")
 
-    def respond(self, user_message: str, profile_key: str = "profile_1") -> str:
+    def __init__(self):
+        self._histories: dict = {}
+        self._lock = threading.Lock()
+
+    # ── session-scoped history ────────────────────────────────────────
+    def _history(self, session_key: str) -> list:
+        with self._lock:
+            return self._histories.setdefault(session_key or "default", [])
+
+    def respond(self, user_message: str, profile_key: str = "profile_1",
+                session_key: str = "default") -> str:
         """
         Returns a response string for the given user message and profile.
-        Automatically cascades through available AI models (Gemini -> Groq LLaMA3 -> Groq Mixtral)
-        to ensure high availability without falling back to the offline keyword engine
-        unless absolutely all APIs fail.
+        Automatically cascades through available AI models (Gemini -> Groq)
+        to ensure high availability, falling back to the offline keyword
+        engine only when every API call fails.
         """
         profile = _PROFILES.get(profile_key, _PROFILES["profile_1"])
-
-        if user_message.lower() == "debug":
-            return f"HAS_GENAI: {HAS_GENAI}, GEMINI: {bool(GEMINI_API_KEY)}, HAS_GROQ: {HAS_GROQ}, GROQ: {bool(GROQ_API_KEY)}"
+        history = self._history(session_key)
 
         # 1. Try Gemini first (if configured)
         if HAS_GENAI and _genai_client:
             try:
-                reply = self._generate_gemini_response(user_message, profile)
-                self._log(user_message, reply, profile["name"] + " (Gemini)")
+                reply = self._generate_gemini_response(user_message, profile, history)
+                self._log(history, user_message, reply, profile["name"] + " (Gemini)")
                 return reply
             except Exception as e:
-                logging.warning(f"Gemini API failed: {e}. Trying Groq LLaMA3...")
+                logging.warning(f"Gemini API failed: {e}. Trying Groq...")
 
-        # 2. Try Groq LLaMA 3.1 8B (Fastest)
+        # 2. Try each Groq model in order
         groq_error = ""
-        if GROQ_API_KEY:
-            try:
-                reply = self._generate_groq_response(user_message, profile, model="llama-3.1-8b-instant")
-                self._log(user_message, reply, profile["name"] + " (Groq LLaMA 3.1 8B)")
-                return reply
-            except Exception as e:
-                groq_error = str(e)
-                logging.warning(f"Groq LLaMA 3.1 8B failed: {e}. Trying Groq LLaMA 3.1 70B...")
-            
-            # 3. Try Groq LLaMA 3.1 70B as a secondary backup
-            try:
-                reply = self._generate_groq_response(user_message, profile, model="llama-3.1-70b-versatile")
-                self._log(user_message, reply, profile["name"] + " (Groq LLaMA 3.1 70B)")
-                return reply
-            except Exception as e:
-                groq_error = str(e)
-                logging.error(f"Groq LLaMA 3.1 70B failed: {e}. All AI models failed.")
+        if _groq_client or GROQ_API_KEY:
+            for model in self.GROQ_MODELS:
+                try:
+                    reply = self._generate_groq_response(user_message, profile, model)
+                    self._log(history, user_message, reply, f"{profile['name']} (Groq {model})")
+                    return reply
+                except Exception as e:
+                    groq_error = str(e)
+                    logging.warning(f"Groq {model} failed: {e}.")
 
-        # 4. Ultimate Fallback: Offline Engine
+        # 3. Ultimate Fallback: Offline Engine
         reply = self._generate_offline_response(user_message, profile)
         if groq_error:
             reply = f"[Groq Error: {groq_error}] " + reply
-        self._log(user_message, reply, profile["name"] + " (Offline)")
+        self._log(history, user_message, reply, profile["name"] + " (Offline)")
         return reply
 
-    def _generate_gemini_response(self, user_message: str, profile: dict) -> str:
+    def _generate_gemini_response(self, user_message: str, profile: dict,
+                                  history: list) -> str:
         """Calls the Gemini API using google.generativeai (old SDK)."""
         system_prompt = (
             f"You are {profile['name']}. Your personality style is: {profile['style']}. "
@@ -283,7 +310,7 @@ class ConversationEngine:
 
         # Build conversation history as a list of dicts
         contents = []
-        for h in self.history[-10:]:   # last 10 turns to stay within token limits
+        for h in history[-10:]:   # last 10 turns to stay within token limits
             contents.append({"role": "user", "parts": [h["user"]]})
             contents.append({"role": "model", "parts": [h["ai"]]})
         contents.append({"role": "user", "parts": [user_message]})
@@ -357,37 +384,38 @@ class ConversationEngine:
             raise Exception("Invalid response payload from Groq HTTP API")
 
     def _generate_offline_response(self, user_message: str, profile: dict) -> str:
-        """The heavily expanded 100x keyword offline matcher."""
+        """Offline keyword matcher using whole-word boundaries."""
         msg_lower = user_message.lower()
 
         # Try to find a match
         possible_replies = []
         for pattern, replies in profile["responses"].items():
-            keywords = pattern.split("|")
-            if any(kw in msg_lower for kw in keywords):
+            keywords = [kw for kw in pattern.split("|") if kw.strip()]
+            if any(_keyword_hit(kw, msg_lower) for kw in keywords):
                 possible_replies.extend(replies)
-                
+
         if possible_replies:
             return random.choice(possible_replies)
 
         return random.choice(_FALLBACK_RESPONSES)
 
-    def _log(self, user_msg: str, ai_reply: str, profile_name: str):
-        """Stores the conversation exchange in memory for session logging."""
-        self.history.append({
-            "user":    user_msg,
-            "ai":      ai_reply,
-            "profile": profile_name
-        })
-        
-        # Keep history from growing indefinitely (keep last 20 turns)
-        if len(self.history) > 20:
-            self.history = self.history[-20:]
+    def _log(self, history: list, user_msg: str, ai_reply: str, profile_name: str):
+        """Appends the exchange to a session-scoped history list (max 20 turns)."""
+        with self._lock:
+            history.append({
+                "user":    user_msg,
+                "ai":      ai_reply,
+                "profile": profile_name,
+            })
+            # Keep history from growing indefinitely (keep last 20 turns)
+            if len(history) > 20:
+                del history[:-20]
 
-    def get_history(self) -> list[dict]:
-        """Returns the full conversation history for this session."""
-        return self.history
+    def get_history(self, session_key: str = "default") -> list[dict]:
+        """Returns the conversation history for a session."""
+        return list(self._history(session_key))
 
-    def clear_history(self):
+    def clear_history(self, session_key: str = "default"):
         """Resets the conversation for a new session."""
-        self.history = []
+        with self._lock:
+            self._histories.pop(session_key or "default", None)
