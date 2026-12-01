@@ -6,8 +6,16 @@ Authors: Yusuf Yılmaz, Alperen Enes Yaman, Yiğit Burak Çetin,
          Hani Saleh Ali Saad Al-Shalal, Mustafa Özkürkcü
 """
 
-import io
 import os
+
+# Must be set before pyarrow is first imported (it arrives transitively through
+# datasets -> pandas). With pyarrow's default bundled memory pool the import
+# segfaults (0xC0000005) once torch/librosa are already loaded on Windows;
+# falling back to the system allocator makes the import reliable. setdefault
+# keeps an explicit operator override intact.
+os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
+
+import io
 import asyncio
 import base64
 import time

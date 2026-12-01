@@ -16,6 +16,12 @@ REM the one-time F5-TTS checkpoint download on a fresh machine. Leave the
 REM variable alone unless the operator sets it themselves.
 REM set HF_HUB_OFFLINE=1
 
+REM Force pyarrow onto the system allocator. With its default bundled memory
+REM pool, importing pyarrow (reached via datasets -> pandas) crashes the
+REM process with an access violation (0xC0000005) once torch/librosa are
+REM already resident. Using the system pool makes the backend import reliably.
+set ARROW_DEFAULT_MEMORY_POOL=system
+
 REM Kill any stale server already on port 8000 (prevents "address in use" crash)
 powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 
